@@ -619,3 +619,19 @@ class TestCategoryAliases(unittest.TestCase):
     def test_empty_category_is_rejected(self):
         with self.assertRaises(ValueError):
             filler.apply_category_fixes([{"category": "  "}])
+
+
+class TestResolveDepartment(unittest.TestCase):
+    """A blank department column means the default, not a change to ''
+    (the 2026-11-30 Boston run stopped on exactly that)."""
+
+    def test_blank_and_missing_mean_default(self):
+        self.assertEqual(filler.resolve_department(""), "Sales and Marketing")
+        self.assertEqual(filler.resolve_department("   "), "Sales and Marketing")
+        self.assertEqual(filler.resolve_department(None), "Sales and Marketing")
+
+    def test_explicit_department_passes_through(self):
+        self.assertEqual(filler.resolve_department("Executive Management"),
+                         "Executive Management")
+        self.assertEqual(filler.resolve_department(" Sales and Marketing "),
+                         "Sales and Marketing")

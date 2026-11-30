@@ -226,6 +226,17 @@ def resolve_category(value):
     return CATEGORY_ALIASES.get(value, value)
 
 
+DEFAULT_DEPARTMENT = "Sales and Marketing"
+
+
+def resolve_department(value):
+    """Department for a CSV line: the CSV value, or the default when the
+    column is blank/missing. (row.get('department', DEFAULT) is NOT
+    enough — a present-but-empty column returns '', and the 2026-11-30
+    Boston run then tried to change the department to '' and stopped.)"""
+    return (value or "").strip() or DEFAULT_DEPARTMENT
+
+
 def apply_category_fixes(rows):
     """Rewrite each row's category to its exact NetSuite label, in place.
 
@@ -342,6 +353,7 @@ def fill_popupselect(driver, wait, display_selector, hidden_selector, value, lab
 def check_department(driver, wait, wanted):
     """Department defaults to Sales and Marketing. Verify it; only attempt
     a change if the CSV asks for something else."""
+    wanted = resolve_department(wanted)
     el = find_input(driver, wait, SEL_LINE_DEPARTMENT_DISPLAY, "Department")
     current = el.get_attribute("value") or el.get_attribute("title") or ""
     if current.strip() == wanted.strip():
