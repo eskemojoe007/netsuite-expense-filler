@@ -196,6 +196,7 @@ SEL_LINE_ATTACH_NEW = cell("expmediaitem", "a#expmediaitem_popup_new")
 SEL_LINE_ATTACH_DISPLAY = cell("expmediaitem", "input#expense_expmediaitem_display")
 SEL_LINE_ATTACH_HIDDEN = (By.ID, "hddn_expense_expmediaitem_fs")
 SEL_ADD_LINE = (By.ID, "expense_addedit")
+SEL_LINE_CLEAR = (By.ID, "expense_clear")
 
 # Popup window (file upload) — opened by the Attach File "+" button.
 SEL_POPUP_FILE = (By.CSS_SELECTOR, 'input[name="mediafile"]')
@@ -224,6 +225,46 @@ def resolve_category(value):
     """Exact NetSuite label for a CSV category value (alias or itself)."""
     value = (value or "").strip()
     return CATEGORY_ALIASES.get(value, value)
+
+
+def validate_rows(rows):
+    """Pre-flight problems that would otherwise stop the run mid-fill
+    (the Business Reason cap lives on NetSuite's custcol_reason field;
+    it was only checked inside the fill loop, so the 2026-11-30 Boston
+    run filled 16 lines before line 17's 337-char reason stopped it).
+    Returns a list of problems; empty means OK."""
+    problems = []
+    for i, row in enumerate(rows, start=1):
+        reason = row.get("business_reason") or ""
+        if len(reason) > 300:
+            problems.append(
+                f"line {i}: Business Reason is {len(reason)} chars "
+                f"(max 300): {reason[:80]}...")
+        if (row.get("project") or "").strip() and \
+                not (row.get("project_task") or "").strip():
+            problems.append(f"line {i}: has a project but no project_task")
+    return problems
+
+
+def match_committed(rows, committed):
+    """How many leading CSV rows the open report's committed lines
+    already cover. `committed` is a list of (date, amount) pairs read
+    from the report, in order. Raises ValueError on the first mismatch
+    or on more committed lines than the CSV has — resuming onto the
+    wrong report must never happen silently."""
+    import datetime
+    if len(committed) > len(rows):
+        raise ValueError(
+            f"the open report has {len(committed)} committed lines, more "
+            f"than the CSV's {len(rows)} — wrong report?")
+    for i, ((cdate, camount), row) in enumerate(zip(committed, rows), start=1):
+        rdate = datetime.datetime.strptime(row["date"], "%m/%d/%Y").date()
+        if cdate != rdate or abs(camount - float(row["amount"])) > 0.005:
+            raise ValueError(
+                f"committed line {i} is {cdate} ${camount:.2f}, but CSV "
+                f"line {i} is {row['date']} ${row['amount']} — the open "
+                "report does not match this CSV")
+    return len(committed)
 
 
 DEFAULT_DEPARTMENT = "Sales and Marketing"
@@ -634,6 +675,80 @@ def wait_for_blank_report(driver):
     raise RuntimeError("No blank Expense Report opened within 30 minutes.")
 
 
+COMMITTED_ROWS_XPATH = ('//tr[@data-ui-role="sublist-row"]'
+                        '[td[@data-field-name="expensedate"]]'
+                        '[not(contains(@class, "uir-machine-row-focused"))]')
+
+
+def read_committed_lines(driver):
+    """(date, amount) for each committed expense line, in order. The
+    focused edit row is excluded — it is the line being typed, not a
+    committed one."""
+    import datetime
+    out = []
+    for tr in driver.find_elements(By.XPATH, COMMITTED_ROWS_XPATH):
+        date_text = tr.find_element(
+            By.CSS_SELECTOR, 'td[data-field-name="expensedate"]').text.strip()
+        amount_text = tr.find_element(
+            By.CSS_SELECTOR, 'td[data-field-name="amount"]').text.strip()
+        amount = float(amount_text.replace("$", "").replace(",", ""))
+        out.append((datetime.datetime.strptime(date_text, "%m/%d/%Y").date(),
+                    amount))
+    return out
+
+
+def wait_for_resume_report(driver):
+    """--resume: poll the tabs for an Expense Report that already has
+    committed lines — the draft an earlier stopped run left behind."""
+    print("Waiting for the partly-filled Expense Report (--resume):")
+    print("switch to the tab holding the draft from the stopped run.")
+    deadline = time.time() + REPORT_WAIT_SECONDS
+    while time.time() < deadline:
+        for handle in list(driver.window_handles):
+            try:
+                driver.switch_to.window(handle)
+                url = driver.current_url
+                if "exprept.nl" not in url or not driver.find_elements(
+                        By.CSS_SELECTOR, 'form[name="main_form"] #trandate'):
+                    continue
+                if has_committed_lines(driver):
+                    print(f"Partly-filled Expense Report found: {url}")
+                    return
+            except WebDriverException:
+                continue  # tab closed or navigating mid-check
+        time.sleep(2)
+    raise RuntimeError("No partly-filled Expense Report found within 30 minutes.")
+
+
+def clear_partial_edit_row(driver, wait):
+    """If the edit row holds a half-typed line (an earlier run stopped
+    mid-line), discard it with the sublist's Cancel button so the line
+    is re-entered cleanly from the CSV. A fresh edit row — where only
+    the date NetSuite carries over from the previous line is present —
+    is left alone. Returns True if a partial line was discarded."""
+    amounts = driver.find_elements(*SEL_LINE_AMOUNT)
+    categories = driver.find_elements(*SEL_LINE_CATEGORY_HIDDEN)
+    amount_val = (amounts[0].get_attribute("value") or "").strip() if amounts else ""
+    category_val = (categories[0].get_attribute("value") or "").strip() if categories else ""
+    if not amount_val and not category_val:
+        return False
+    clear = wait.until(EC.element_to_be_clickable(SEL_LINE_CLEAR))
+    driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", clear)
+    clear.click()
+    time.sleep(1)
+    alert = take_alert(driver)
+    if alert:
+        print(f"  NetSuite prompt while discarding the partial line: {alert}")
+    amounts = driver.find_elements(*SEL_LINE_AMOUNT)
+    left = (amounts[0].get_attribute("value") or "").strip() if amounts else ""
+    if left:
+        raise RuntimeError(
+            "The half-typed line could not be discarded (its amount is "
+            "still present). Clear it by hand in the browser, then run "
+            "again with --resume. Stopping before any submit.")
+    return True
+
+
 def save_debug_page(driver):
     """Dump the current page HTML next to this script so a failed selector
     can be checked against the real DOM. Written to the repo folder (not
@@ -891,6 +1006,13 @@ def main():
                              "the downloads folder into the trip folder: the "
                              "newest .zip, or the ZIP named. This is the "
                              "only write the script does outside NetSuite.")
+    parser.add_argument("--resume", action="store_true",
+                        help="Finish a partly-filled report an earlier "
+                             "stopped run left open in the browser: verify "
+                             "its committed lines match the CSV's first "
+                             "lines, discard any half-typed line, and fill "
+                             "only the remaining lines. Never use on a "
+                             "report that was not started from this CSV.")
     args = parser.parse_args()
     start_run_log()
     # Resolve the target: an explicit path wins; --trip names a folder
@@ -942,6 +1064,15 @@ def main():
     for raw, (fixed, count) in sorted(mappings.items()):
         print(f"Category fix: {raw!r} -> {fixed!r} ({count} line(s))")
     print("Categories (exact NetSuite labels): " + ", ".join(categories))
+    # Everything that can be checked without the browser is checked
+    # here, so a bad line stops the run BEFORE any line is filled —
+    # never after 16 good ones.
+    problems = validate_rows(rows)
+    if problems:
+        for problem in problems:
+            print(f"STOPPED: {problem}")
+        print("Fix the CSV and run again — nothing was opened or submitted.")
+        sys.exit(1)
     if args.phase:
         print(f"Phase: {args.phase}")
     missing = [r["receipt_file"] for r in rows
@@ -977,11 +1108,33 @@ def main():
     wait = WebDriverWait(driver, 20)
     try:
         # Login and 2FA are done by hand in the browser — never automated.
-        wait_for_blank_report(driver)
-        fill_text(driver, wait, SEL_HEADER_DATE, report_date, "Report date")
-        fill_text(driver, wait, SEL_HEADER_REPORT_NAME, report_name, "Report name")
+        start = 0
+        if args.resume:
+            wait_for_resume_report(driver)
+            committed = read_committed_lines(driver)
+            try:
+                start = match_committed(rows, committed)
+            except ValueError as exc:
+                raise RuntimeError(f"Cannot resume: {exc}")
+            print(f"Resume: {start} of {len(rows)} lines are already "
+                  "committed and match the CSV.")
+            if clear_partial_edit_row(driver, wait):
+                print("  Discarded the half-typed line; it will be "
+                      "re-entered from the CSV.")
+            name_els = driver.find_elements(*SEL_HEADER_REPORT_NAME)
+            current_name = (name_els[0].get_attribute("value") or "").strip() \
+                if name_els else ""
+            if current_name == report_name:
+                print(f"  Header already set ({report_name}); leaving it.")
+            else:
+                fill_text(driver, wait, SEL_HEADER_DATE, report_date, "Report date")
+                fill_text(driver, wait, SEL_HEADER_REPORT_NAME, report_name, "Report name")
+        else:
+            wait_for_blank_report(driver)
+            fill_text(driver, wait, SEL_HEADER_DATE, report_date, "Report date")
+            fill_text(driver, wait, SEL_HEADER_REPORT_NAME, report_name, "Report name")
 
-        for i, row in enumerate(rows, start=1):
+        for i, row in enumerate(rows[start:], start=start + 1):
             print(f"Line {i}: {row['date']} {row['memo_vendor']} ${row['amount']}")
             fill_text(driver, wait, SEL_LINE_DATE, row["date"], "Line Date")
             fill_popupselect(driver, wait, SEL_LINE_CATEGORY, SEL_LINE_CATEGORY_HIDDEN,

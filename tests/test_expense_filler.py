@@ -635,3 +635,65 @@ class TestResolveDepartment(unittest.TestCase):
                          "Executive Management")
         self.assertEqual(filler.resolve_department(" Sales and Marketing "),
                          "Sales and Marketing")
+
+
+class TestValidateRows(unittest.TestCase):
+    """Pre-flight: problems that used to stop a run mid-fill are now
+    caught before the browser opens (Boston line 17, 2026-11-30)."""
+
+    def test_overlong_reason_flagged_with_line_number(self):
+        rows = [{"business_reason": "x" * 301, "project": "", "project_task": ""}]
+        problems = filler.validate_rows(rows)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("line 1", problems[0])
+        self.assertIn("301", problems[0])
+
+    def test_exactly_300_chars_is_ok(self):
+        rows = [{"business_reason": "x" * 300, "project": "", "project_task": ""}]
+        self.assertEqual(filler.validate_rows(rows), [])
+
+    def test_project_without_task_flagged(self):
+        rows = [{"business_reason": "ok", "project": "P", "project_task": ""}]
+        self.assertEqual(len(filler.validate_rows(rows)), 1)
+
+
+class TestMatchCommitted(unittest.TestCase):
+    """--resume matching: the open report's committed lines must be an
+    exact (date, amount) prefix of the CSV, or resume refuses."""
+
+    ROWS = [{"date": "11/15/2026", "amount": "92.00"},
+            {"date": "11/16/2026", "amount": "11.09"},
+            {"date": "11/19/2026", "amount": "413.26"}]
+
+    def committed(self, *pairs):
+        import datetime
+        return [(datetime.datetime.strptime(d, "%m/%d/%Y").date(), a)
+                for d, a in pairs]
+
+    def test_no_committed_lines(self):
+        self.assertEqual(filler.match_committed(self.ROWS, []), 0)
+
+    def test_exact_prefix(self):
+        got = filler.match_committed(
+            self.ROWS, self.committed(("11/15/2026", 92.00), ("11/16/2026", 11.09)))
+        self.assertEqual(got, 2)
+
+    def test_full_match(self):
+        got = filler.match_committed(
+            self.ROWS, self.committed(("11/15/2026", 92.00), ("11/16/2026", 11.09),
+                                      ("11/19/2026", 413.26)))
+        self.assertEqual(got, 3)
+
+    def test_amount_mismatch_refused(self):
+        with self.assertRaises(ValueError):
+            filler.match_committed(self.ROWS, self.committed(("11/15/2026", 92.01)))
+
+    def test_date_mismatch_refused(self):
+        with self.assertRaises(ValueError):
+            filler.match_committed(self.ROWS, self.committed(("11/14/2026", 92.00)))
+
+    def test_more_committed_than_csv_refused(self):
+        with self.assertRaises(ValueError):
+            filler.match_committed(
+                self.ROWS[:1], self.committed(("11/15/2026", 92.00),
+                                              ("11/16/2026", 11.09)))
