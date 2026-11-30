@@ -306,12 +306,31 @@ def find_input(driver, wait, selector, label):
             # cell() selectors are "<edit row> > td[...] <suffix>"; the
             # suffix never contains a space.
             td_css = css.rsplit(" ", 1)[0]
-            td = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, td_css)))
             if not _shown(driver, selector):
-                ActionChains(driver).move_to_element(td).click().perform()
-                try:
-                    WebDriverWait(driver, 5).until(lambda d: _shown(d, selector))
-                except TimeoutException:
+                # One click usually moves focus, but as the sublist grows
+                # the edit row can sit under the sticky footer or a
+                # re-render can swallow the click (2026-11-30: line 9's
+                # date click left focus on 'refnumber' after 8 clean
+                # lines). Retry: re-locate the cell each time, scroll it
+                # to mid-viewport, alternate a real mouse click with a
+                # DOM click, and only give up after all attempts.
+                for attempt in range(3):
+                    td = wait.until(EC.presence_of_element_located(
+                        (By.CSS_SELECTOR, td_css)))
+                    driver.execute_script(
+                        "arguments[0].scrollIntoView({block: 'center'});", td)
+                    time.sleep(0.3)
+                    if attempt < 2:
+                        ActionChains(driver).move_to_element(td).click().perform()
+                    else:
+                        driver.execute_script("arguments[0].click();", td)
+                    try:
+                        WebDriverWait(driver, 5).until(
+                            lambda d: _shown(d, selector))
+                        break
+                    except TimeoutException:
+                        continue
+                else:
                     raise RuntimeError(
                         f"{label}: clicking its cell did not move focus there "
                         f"(focused cell is {focused_cell(driver)!r}). "
