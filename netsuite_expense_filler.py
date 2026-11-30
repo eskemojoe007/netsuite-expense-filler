@@ -207,6 +207,46 @@ SEL_POPUP_SAVE = (By.ID, "submitter")
 #   JSmith Week Ending 10/31/26
 # No real report, employee, or receipt data is baked into this script.
 
+# NetSuite's Category popupselect commits ONLY on an exact label match —
+# anything else pops a 'No Match' alert and kills the run mid-form (the
+# 2026-11-30 Boston run died on line 1 this way). CSVs prepared outside
+# NetSuite sometimes carry near-miss spellings, so known aliases are
+# translated to the exact NetSuite label up front, before the browser
+# opens, and every mapping applied is printed for the record. Matching
+# stays exact: an unrecognized category is typed as-is and still stops
+# the run safely on NetSuite's alert rather than being guessed at.
+CATEGORY_ALIASES = {
+    "Event: Automation Fair": "Conference - Automation",
+}
+
+
+def resolve_category(value):
+    """Exact NetSuite label for a CSV category value (alias or itself)."""
+    value = (value or "").strip()
+    return CATEGORY_ALIASES.get(value, value)
+
+
+def apply_category_fixes(rows):
+    """Rewrite each row's category to its exact NetSuite label, in place.
+
+    Returns (mappings, categories): mappings maps each aliased CSV value
+    to (exact label, line count); categories is the sorted set of final
+    labels that will be typed. Raises ValueError on an empty category —
+    better to stop before login than on NetSuite's alert mid-run."""
+    mappings = {}
+    categories = set()
+    for row in rows:
+        raw = (row.get("category") or "").strip()
+        if not raw:
+            raise ValueError("a CSV line has an empty category")
+        fixed = resolve_category(raw)
+        if fixed != raw:
+            count = mappings.get(raw, (fixed, 0))[1] + 1
+            mappings[raw] = (fixed, count)
+        row["category"] = fixed
+        categories.add(fixed)
+    return mappings, sorted(categories)
+
 
 def take_alert(driver):
     """If a browser alert is open, return its text and accept it; else None.
@@ -858,6 +898,19 @@ def main():
         rows = list(csv.DictReader(f))
     print(f"{csv_path}: {len(rows)} expense lines, "
           f"total ${sum(float(r['amount']) for r in rows):.2f}")
+    # Categories are settled here, before the browser opens: known
+    # aliases become the exact NetSuite label (see CATEGORY_ALIASES),
+    # so a spelling NetSuite doesn't know never surfaces as a 'No
+    # Match' alert mid-run.
+    try:
+        mappings, categories = apply_category_fixes(rows)
+    except ValueError as exc:
+        print(f"STOPPED: {exc}. Fix the CSV and run again — "
+              "nothing was opened or submitted.")
+        sys.exit(1)
+    for raw, (fixed, count) in sorted(mappings.items()):
+        print(f"Category fix: {raw!r} -> {fixed!r} ({count} line(s))")
+    print("Categories (exact NetSuite labels): " + ", ".join(categories))
     if args.phase:
         print(f"Phase: {args.phase}")
     missing = [r["receipt_file"] for r in rows

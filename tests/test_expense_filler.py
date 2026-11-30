@@ -587,3 +587,35 @@ class TestAttachmentAndRunLog(unittest.TestCase):
         tee.write("hello\n")
         self.assertEqual(out.getvalue(), "hello\n")
         self.assertEqual(log.getvalue(), "hello\n")
+
+
+class TestCategoryAliases(unittest.TestCase):
+    """NetSuite commits categories only on an exact label match, so
+    known CSV aliases are translated pre-flight (2026-11-30 Boston run:
+    'Event: Automation Fair' popped NetSuite's 'No Match' alert)."""
+
+    def test_known_alias_resolves_to_exact_label(self):
+        self.assertEqual(filler.resolve_category("Event: Automation Fair"),
+                         "Conference - Automation")
+
+    def test_unaliased_category_passes_through_stripped(self):
+        self.assertEqual(filler.resolve_category("  Meals Overhead "),
+                         "Meals Overhead")
+
+    def test_apply_rewrites_rows_and_reports_mapping(self):
+        rows = [{"category": "Event: Automation Fair"},
+                {"category": "Event: Automation Fair"},
+                {"category": "Meals Overhead"}]
+        mappings, categories = filler.apply_category_fixes(rows)
+        self.assertEqual([r["category"] for r in rows],
+                         ["Conference - Automation",
+                          "Conference - Automation", "Meals Overhead"])
+        self.assertEqual(mappings,
+                         {"Event: Automation Fair":
+                          ("Conference - Automation", 2)})
+        self.assertEqual(categories,
+                         ["Conference - Automation", "Meals Overhead"])
+
+    def test_empty_category_is_rejected(self):
+        with self.assertRaises(ValueError):
+            filler.apply_category_fixes([{"category": "  "}])
